@@ -10,87 +10,126 @@ Runs silently in the background.
 * Looks away for **> 0.5s** → **Media pauses**
 * Looks back at camera → **Rewinds 3s & resumes**
 * Smooth detection using buffered gaze tracking
+* Head pose tracked on both **yaw (left/right)** and **pitch (up/down)** axes
+* Live camera window showing gaze status, face mesh, and pose angles
 * Runs in background silently
 
 ---
 
 ## Requirements
 
-Install basic dependencies:
-
-```bash
-pip install opencv-python numpy keyboard
-pip install winrt-Windows.Media.Control winrt-Windows.Foundation
-```
+* Windows 10/11
+* **Python 3.10** (required for MediaPipe — see setup below)
 
 ---
 
-## Installing dlib
+## Setup
 
-`pip install dlib` may fail on Windows. Use a prebuilt wheel instead:
+MediaPipe does not support the latest Python versions, so the project runs inside a **Python 3.10 virtual environment**.
 
-1. Go to:
-   https://github.com/z-mahmud22/Dlib_Windows_Python3.x
-
-2. Download the correct `.whl` file for your Python version:
-
-| Python Version | File                                    |
-| -------------- | --------------------------------------- |
-| 3.9            | dlib-19.22.99-cp39-cp39-win_amd64.whl   |
-| 3.10           | dlib-19.22.99-cp310-cp310-win_amd64.whl |
-| 3.11           | dlib-19.24.1-cp311-cp311-win_amd64.whl  |
-| 3.12           | dlib-19.24.99-cp312-cp312-win_amd64.whl |
-| 3.13           | dlib-20.0.99-cp313-cp313-win_amd64.whl  |
-| 3.14           | dlib-20.0.99-cp314-cp314-win_amd64.whl  |
-
-3. Install:
-
+### 1. Install Python 3.10
+Type this in your terminal
 ```bash
-pip install <downloaded_file>
+winget install -e --id Python.Python.3.10
+```
+Or manually download and install from [python.org](https://www.python.org/downloads/) <br>
+Make sure `py -3.10` works in your terminal.
+
+### 2. Create the venv and install dependencies
+
+Run once:
+
+```bat
+setup.bat
 ```
 
----
+This creates `venv_smartface/` and installs all dependencies automatically:
 
-## Model Download
-
-Download the facial landmark model:
-
-https://github.com/italojs/facial-landmarks-recognition/raw/master/shape_predictor_68_face_landmarks.dat
-
-Place it in your project directory and update the path in the code if necessary.
+```
+mediapipe==0.10.14
+opencv-python
+numpy
+keyboard
+winrt-Windows.Media.Control 
+winrt-Windows.Foundation
+```
 
 ---
 
 ## Usage
 
-```bash
-python main.py
+```bat
+run.bat
 ```
 
-* Runs silently in the background
-* Press `Ctrl + Shift + q` in terminal to stop
+Or manually:
+
+```bash
+venv_smartface\Scripts\python.exe main.py
+```
+
+* A camera window opens showing your face mesh and gaze status
+* Press `Ctrl + Shift + Q` to stop
+
+---
+
+## Camera Window
+
+The live preview shows:
+
+| Element | Meaning |
+|---|---|
+| 🟢 Green dot + `LOOKING` | Gaze detected, media playing |
+| 🔴 Red dot + `LOOKING AWAY` | Gaze lost, media will pause |
+| `PLAYING` / `PAUSED` (top-right) | Current media state |
+| Yellow dots | 6 landmark points used for pose estimation |
+| Face mesh contours | Full 3D mesh overlay |
+| Yaw / Pitch readout (bottom-left) | Live head angle in degrees |
+| Grey guide lines | Yaw and pitch threshold boundaries |
+
+Set `SHOW_WINDOW = False` in `main.py` to run fully headless.
+
+---
+
+## Configuration
+
+All tunable values are at the top of `main.py`:
+
+| Variable | Default | Description |
+|---|---|---|
+| `YAW_THRESHOLD` | `20` | Degrees left/right before "looking away" |
+| `PITCH_THRESHOLD` | `25` | Degrees up/down before "looking away" |
+| `BUFFER_SIZE` | `15` | Frames to smooth gaze over |
+| `LOOK_AWAY_TRIGGER` | `0.5` | Seconds before pause fires |
+| `COOLDOWN_PAUSE` | `2.0` | Min seconds between pause actions |
+| `COOLDOWN_RESUME` | `0.5` | Min seconds between resume actions |
+| `REWIND_SECONDS` | `3` | Seconds rewound on resume |
+| `SHOW_WINDOW` | `True` | Show/hide the camera overlay window |
+| `QUIT_HOTKEY` | `ctrl+shift+q` | Global hotkey to stop the script |
 
 ---
 
 ## Compatibility
 
 * Windows only (uses WinRT media control)
-* Python 3.9 – 3.14
+* Python 3.10 (MediaPipe requirement)
+* Works with most media apps: Chrome, Edge, Spotify, VLC, etc.
+
+---
+
+## How it works
+
+* Uses **MediaPipe FaceMesh** (478 landmarks) to estimate head pose
+* Solves yaw and pitch from 6 anatomical landmarks via `cv2.solvePnP`
+* Applies **buffer smoothing** over 15 frames to avoid flickering
+* Uses the **WinRT API** to control system media playback
 
 ---
 
 ## Notes
 
 * Works best with good lighting and a front-facing camera
-* Supports most media apps (Chrome, Edge, Spotify, etc.)
-
----
-
-## How it works
-
-* Uses **dlib facial landmarks** to estimate head pose (yaw)
-* Applies **buffer smoothing** to avoid flickering
-* Uses **WinRT API** to control system media playback
+* No internet connection required — all processing is local
 
 ---
 

@@ -1,5 +1,5 @@
 import cv2
-import dlib
+import mediapipe as mp
 import numpy as np
 import asyncio
 import time
@@ -7,42 +7,50 @@ import threading
 import keyboard
 import winrt.windows.media.control as wmc
 
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning)
 
 # ── Config ────────────────────────────────────────────────────────
-LANDMARK_MODEL    = r"shape_predictor_68_face_landmarks.dat"
-YAW_THRESHOLD     = 20       # degrees left/right before considered "looking away"
-BUFFER_SIZE       = 15       # frames to smooth gaze over (higher = more stable)
-LOOK_AWAY_TRIGGER = 0.5      # seconds looking away before pausing
-COOLDOWN_PAUSE    = 2.0      # seconds between pause actions
-COOLDOWN_RESUME   = 0.5      # seconds between resume actions
-REWIND_SECONDS    = 3        # seconds to rewind on resume
-RESIZE_FACTOR     = 0.5      # scale factor for face detection (lower = faster)
-QUIT_HOTKEY       = "ctrl+shift+q"   # hotkey to stop the script
+YAW_THRESHOLD     = 15        # degrees left/right before "looking away"
+BUFFER_SIZE       = 15        # frames to smooth gaze (higher = more stable)
+LOOK_AWAY_TRIGGER = 0.5       # seconds looking away before pausing
+COOLDOWN_PAUSE    = 2.0       # seconds between pause actions
+COOLDOWN_RESUME   = 0.5       # seconds between resume actions
+REWIND_SECONDS    = 3         # seconds to rewind on resume
+SHOW_WINDOW       = True      # set False to run headless
+QUIT_HOTKEY       = "ctrl+shift+q"
 
 
-# ── Face detection setup ──────────────────────────────────────────
-detector  = dlib.get_frontal_face_detector()
-predictor = dlib.shape_predictor(LANDMARK_MODEL)
+# ── MediaPipe setup ───────────────────────────────────────────────
+mp_face_mesh = mp.solutions.face_mesh
+face_mesh    = mp_face_mesh.FaceMesh(
+    static_image_mode=False,
+    max_num_faces=1,
+    refine_landmarks=True,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5,
+)
+
+# Indices for the 6-point pose estimation subset (same anatomical points as before)
+# nose tip, chin, left eye corner, right eye corner, left mouth, right mouth
+POSE_INDICES = [1, 152, 263, 33, 287, 57]
 
 MODEL_POINTS = np.array([
-    ( 0.0,    0.0,    0.0),
-    ( 0.0,  -330.0,  -65.0),
-    (-165.0,  170.0, -135.0),
-    ( 165.0,  170.0, -135.0),
-    (-150.0, -150.0, -125.0),
-    ( 150.0, -150.0, -125.0),
-])
+    ( 0.0,    0.0,    0.0),      # nose tip
+    ( 0.0,  -330.0,  -65.0),     # chin
+    (-165.0,  170.0, -135.0),    # left eye corner
+    ( 165.0,  170.0, -135.0),    # right eye corner
+    (-150.0, -150.0, -125.0),    # left mouth corner
+    ( 150.0, -150.0, -125.0),    # right mouth corner
+], dtype=np.float64)
 
 
 # ── Gaze detection ────────────────────────────────────────────────
-def get_yaw(landmarks, img_w, img_h):
+def get_head_pose(landmarks, img_w, img_h):
+    """Returns (yaw_deg) from MediaPipe face landmarks."""
     image_points = np.array([
-        (landmarks.part(30).x, landmarks.part(30).y),
-        (landmarks.part(8).x,  landmarks.part(8).y),
-        (landmarks.part(36).x, landmarks.part(36).y),
-        (landmarks.part(45).x, landmarks.part(45).y),
-        (landmarks.part(48).x, landmarks.part(48).y),
-        (landmarks.part(54).x, landmarks.part(54).y),
+        (landmarks[i].x * img_w, landmarks[i].y * img_h)
+        for i in POSE_INDICES
     ], dtype=np.float64)
 
     cam_matrix = np.array([
@@ -51,19 +59,94 @@ def get_yaw(landmarks, img_w, img_h):
         [0,     0,     1        ]
     ], dtype=np.float64)
 
-    _, rvec, _ = cv2.solvePnP(MODEL_POINTS, image_points, cam_matrix, np.zeros((4, 1)))
-    rmat, _    = cv2.Rodrigues(rvec)
-    yaw_rad    = np.arctan2(rmat[1][0], rmat[0][0])
-    return np.degrees(yaw_rad)
+    success, rvec, _ = cv2.solvePnP(
+        MODEL_POINTS, image_points, cam_matrix,
+        np.zeros((4, 1)), flags=cv2.SOLVEPNP_ITERATIVE
+    )
+    if not success:
+        return None, None
+
+    rmat, _ = cv2.Rodrigues(rvec)
+    yaw_deg   = np.degrees(np.arctan2(rmat[1][0], rmat[0][0]))
+    np.sqrt(rmat[2][1]**2 + rmat[2][2]**2)
+    return yaw_deg
 
 
 def check_gaze(yaw):
-    if yaw < -YAW_THRESHOLD:
+    if yaw is None:
         return False
-    elif yaw > YAW_THRESHOLD:
-        return False
-    else:
-        return True
+    return abs(yaw) <= YAW_THRESHOLD
+
+
+# ── Overlay drawing ───────────────────────────────────────────────
+def draw_overlay(frame, looking, paused_by_us, yaw=None, landmarks=None, img_w=640, img_h=480):
+
+    # Draw landmark dots for the 6 pose points
+    if landmarks is not None:
+        for i in POSE_INDICES:
+            x = int(landmarks[i].x * img_w)
+            y = int(landmarks[i].y * img_h)
+            cv2.circle(frame, (x, y), 4, (255, 200, 0), -1)
+
+        # Draw face mesh contour (subtle)
+        from mediapipe.framework.formats import landmark_pb2
+        mp_drawing        = mp.solutions.drawing_utils
+        mp_drawing_styles = mp.solutions.drawing_styles
+        landmark_list = landmark_pb2.NormalizedLandmarkList(landmark=[
+            landmark_pb2.NormalizedLandmark(x=lm.x, y=lm.y, z=lm.z)
+            for lm in landmarks
+        ])
+        mp_drawing.draw_landmarks(
+            frame,
+            landmark_list,
+            mp_face_mesh.FACEMESH_CONTOURS,
+            landmark_drawing_spec=None,
+            connection_drawing_spec=mp_drawing_styles
+                .get_default_face_mesh_contours_style(),
+        )
+
+    # ── Status banner ─────────────────────────────────────────────
+    status_text  = "LOOKING" if looking else "LOOKING AWAY"
+    banner_color = (0, 200, 70) if looking else (30, 50, 220)
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, 0), (img_w, 52), (15, 15, 15), -1)
+    cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
+
+    cv2.circle(frame, (22, 26), 10, banner_color, -1)
+    cv2.putText(frame, status_text,
+                (42, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.85,
+                banner_color, 2, cv2.LINE_AA)
+
+    # Media state (top-right)
+    media_text  = "PAUSED" if paused_by_us else "PLAYING"
+    media_color = (100, 100, 230) if paused_by_us else (200, 200, 200)
+    (tw, _), _ = cv2.getTextSize(media_text, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 1)
+    cv2.putText(frame, media_text,
+                (img_w - tw - 12, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
+                media_color, 1, cv2.LINE_AA)
+
+    # Yaw (bottom-left)
+    if yaw is not None:
+        cv2.putText(frame, f"Yaw: {yaw:+.1f}",
+                    (10, img_h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                    (180, 180, 180), 1, cv2.LINE_AA)
+
+    # Threshold zone lines
+    cx     = img_w // 2
+    zone_w = int(img_w * YAW_THRESHOLD / 90)
+    cy     = img_h // 2
+    cv2.line(frame, (cx - zone_w, 55), (cx - zone_w, img_h - 30), (70, 70, 70), 1)
+    cv2.line(frame, (cx + zone_w, 55), (cx + zone_w, img_h - 30), (70, 70, 70), 1)
+
+    # Quit hint (bottom-right)
+    hint = f"Quit: {QUIT_HOTKEY}"
+    (hw, _), _ = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+    cv2.putText(frame, hint,
+                (img_w - hw - 8, img_h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
+                (90, 90, 90), 1, cv2.LINE_AA)
+
+    return frame
 
 
 # ── Media control ─────────────────────────────────────────────────
@@ -126,7 +209,7 @@ def main():
         running = False
 
     keyboard.add_hotkey(QUIT_HOTKEY, on_quit)
-    print(f"SmartFace Media Control running in background.")
+    print(f"SmartFace Media Control running.")
     print(f"Press {QUIT_HOTKEY} to stop.")
 
     while running:
@@ -135,25 +218,21 @@ def main():
             break
 
         img_h, img_w = frame.shape[:2]
-        gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        small = cv2.resize(gray, (0, 0), fx=RESIZE_FACTOR, fy=RESIZE_FACTOR)
-        faces = detector(small, 0)
-        now   = time.time()
+        # MediaPipe expects RGB
+        rgb    = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        result = face_mesh.process(rgb)
+        now    = time.time()
 
         # ── Raw gaze detection ────────────────────────────────────
-        if len(faces) > 0:
-            face   = faces[0]
-            scaled = dlib.rectangle(
-                int(face.left()   / RESIZE_FACTOR),
-                int(face.top()    / RESIZE_FACTOR),
-                int(face.right()  / RESIZE_FACTOR),
-                int(face.bottom() / RESIZE_FACTOR)
-            )
-            landmarks = predictor(gray, scaled)
-            yaw       = get_yaw(landmarks, img_w, img_h)
-            raw_look  = check_gaze(yaw)
+        yaw = None
+        landmarks_list = None
+
+        if result.multi_face_landmarks:
+            landmarks_list = result.multi_face_landmarks[0].landmark
+            yaw     = get_head_pose(landmarks_list, img_w, img_h)
+            raw_look       = check_gaze(yaw)
         else:
-            raw_look  = False
+            raw_look = False  # no face detected = not looking
 
         # ── Smooth gaze over N frames ─────────────────────────────
         gaze_buffer.append(raw_look)
@@ -188,7 +267,21 @@ def main():
 
         was_looking = looking
 
+        # ── Camera window ─────────────────────────────────────────
+        if SHOW_WINDOW:
+            display = draw_overlay(
+                frame.copy(), looking, paused_by_us,
+                yaw=yaw,
+                landmarks=landmarks_list,
+                img_w=img_w, img_h=img_h,
+            )
+            cv2.imshow("SmartFace - Gaze Monitor", display)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                running = False
+
     cap.release()
+    face_mesh.close()
+    cv2.destroyAllWindows()
     keyboard.remove_all_hotkeys()
     print("Stopped.")
 
