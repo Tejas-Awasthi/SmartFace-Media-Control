@@ -1,4 +1,4 @@
-# SmartFace Media Control
+# SmartFace Media Control (Vibe Coded App)
 
 Automatically pauses and resumes media based on where you're looking.
 Runs silently in the background.
